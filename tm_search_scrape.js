@@ -29,7 +29,10 @@ const DEFAULT_CONTACT_MAX = 200;        // default results per keyword when coll
 const HEADER_WORDS = new Set(['keyword', 'keywords', 'search', 'search term', 'search terms',
                               'term', 'terms', 'query']);
 
-const USAGE = `Usage: node tm_search_scrape.js <keywords.xlsx|.csv> [--max 200] [--out results] [--delay 5] [--lookup-delay 2] [--all-fields] [--skip-existing] [--headless]`;
+const USAGE = `Usage: node tm_search_scrape.js <keywords.xlsx|.csv> [--max 200] [--out results] [--delay 5]
+       [--api-key KEY] [--batches-per-minute 4] [--no-api] [--lookup-delay 2]
+       [--all-fields] [--skip-existing] [--headless]
+The USPTO API key is read from --api-key, the USPTO_API_KEY variable, or api-key.txt in the script folder.`;
 
 // ---------- small helpers ----------
 
@@ -336,17 +339,126 @@ async function lookupContacts(page, searchTmpl, rows, delay) {
       }
       detailCache.set(serial, c);
     }
-    out.push({ 'Name': clean(c.name), 'Email': clean(c.email), 'Phone': clean(c.phone),
-               'Contact name': clean(c.contact), 'Trademark': r.wordmark || '', 'Serial number': serial });
+    out.push(contactRow(c, r));
     if (out.length % 25 === 0 && out.length < rows.length) log(`${out.length}/${rows.length}... `);
   }
   return out;
 }
 
-// Phone numbers are rarely in USPTO's data; drop the column when none were found.
+// Drop the Phone / Law firm columns when no row has a value (the website lookup has neither).
 function dropEmptyPhone(rows) {
-  if (rows.some(r => r.Phone)) return rows;
-  return rows.map(({ Phone, ...rest }) => rest);
+  let out = rows;
+  for (const col of ['Phone', 'Law firm']) {
+    if (!out.some(r => r[col])) out = out.map(({ [col]: _drop, ...rest }) => rest);
+  }
+  return out;
+}
+
+// ---------- official USPTO TSDR API (needs a free API key; much faster) ----------
+
+const TSDR = 'https://tsdrapi.uspto.gov/ts/cd';
+const NO_DETAILS = { name: '', email: '', phone: '', contact: '(no details found)', firm: '' };
+
+function readApiKey(fromCli) {
+  if (fromCli) return fromCli.trim();
+  if (process.env.USPTO_API_KEY) return process.env.USPTO_API_KEY.trim();
+  for (const p of [path.join(__dirname, 'api-key.txt'), path.resolve('api-key.txt')]) {
+    try { const k = fs.readFileSync(p, 'utf8').trim(); if (k) return k; } catch { /* no file */ }
+  }
+  return null;
+}
+
+function contactFromTsdr(tm) {
+  const st = tm.status || {};
+  const c = st.correspondence || {};
+  const groups = (tm.parties && tm.parties.ownerGroups) || {};
+  // Owner group codes go up over time (10 applicant ... 30 registrant, 31+ later owners): highest = current owner.
+  const latest = Object.keys(groups).sort((a, b) => Number(b) - Number(a))[0];
+  const owners = latest ? groups[latest] || [] : [];
+  const emails = new Map();
+  addEmails(c.correspondantEmail && c.correspondantEmail.addresses, emails);
+  addEmails(c.attorneyEmail && c.attorneyEmail.addresses, emails);
+  for (const o of owners) addEmails(o.emailList && o.emailList.addresses, emails);
+  return {
+    name: owners.map(o => o.name).filter(Boolean).join('; '),
+    email: [...emails.values()].join('; '),
+    phone: c.correspondantPhone || '',
+    contact: c.individualFullName || c.attorneyName || '',
+    firm: c.firmName || '',
+    trademark: st.markElement || '',
+  };
+}
+
+// Looks up every serial not already in detailCache. Two lanes run side by side, each within USPTO's
+// published limits: batches of 25 (multiPerMin per minute) and single lookups (~55 per minute).
+async function lookupContactsApi(serials, key, multiPerMin, onProgress) {
+  const queue = [...new Set(serials)].filter(s => !detailCache.has(s));
+  const singlesOnly = [];        // serials from a batch the API rejected; retried one by one
+  const inflight = new Set();
+  let done = 0, failures = 0, pausedUntil = 0, fatal = null;
+  const total = queue.length;
+
+  for (let i = queue.length - 1; i >= 0; i--) {
+    if (!/^\d{8}$/.test(queue[i])) { detailCache.set(queue[i], NO_DETAILS); queue.splice(i, 1); done++; }
+  }
+
+  async function run(batch, multi) {
+    const url = multi ? `${TSDR}/caseMultiStatus/sn?ids=${batch.join(',')}` : `${TSDR}/casestatus/sn${batch[0]}/info.json`;
+    let status, text;
+    try {
+      const r = await fetch(url, { headers: { 'USPTO-API-KEY': key, accept: 'application/json' } });
+      status = r.status; text = await r.text();
+    } catch (e) { status = 0; text = e.message; }
+
+    if (status === 200) {
+      try {
+        const j = JSON.parse(text);
+        const tms = j.trademarks || (j.transactionList || []).flatMap(t => t.trademarks || []);
+        for (const tm of tms) {
+          const sn = String((tm.status && tm.status.serialNumber) || '').padStart(8, '0');
+          detailCache.set(sn, contactFromTsdr(tm));
+        }
+        for (const s of batch) if (!detailCache.has(s)) detailCache.set(s, NO_DETAILS);
+        failures = 0; done += batch.length; onProgress(done, total);
+        return;
+      } catch { status = -1; }
+    }
+    if (status === 401 || status === 403) {
+      throw new Error(`the USPTO API key was rejected (HTTP ${status}). Check api-key.txt.`);
+    }
+    if ((status === 400 || status === 404) && !multi) {
+      detailCache.set(batch[0], NO_DETAILS); done++; onProgress(done, total);
+      return;
+    }
+    if (status === 400 && multi) { singlesOnly.push(...batch); return; } // one bad serial; go one by one
+    // 429 (too many requests), server error or network problem: put back, pause, retry.
+    if (++failures > 10) throw new Error(`the USPTO API keeps failing (HTTP ${status}). Try again later.`);
+    pausedUntil = Date.now() + (status === 429 ? 60000 : 15000);
+    if (multi) queue.unshift(...batch); else singlesOnly.unshift(...batch);
+  }
+
+  const track = p => { inflight.add(p); p.catch(e => { fatal = fatal || e; }).finally(() => inflight.delete(p)); };
+  let nextMulti = 0, nextSingle = 0;
+  while ((queue.length || singlesOnly.length || inflight.size) && !fatal) {
+    const now = Date.now();
+    if (now >= pausedUntil) {
+      if (now >= nextMulti && queue.length >= 2 && multiPerMin > 0) {
+        track(run(queue.splice(0, 25), true));
+        nextMulti = now + 60000 / multiPerMin;
+      } else if (now >= nextSingle && (singlesOnly.length || queue.length)) {
+        track(run([singlesOnly.length ? singlesOnly.shift() : queue.pop()], false));
+        nextSingle = now + 1100;
+      }
+    }
+    await sleep(100);
+  }
+  if (fatal) { await Promise.allSettled([...inflight]); throw fatal; }
+}
+
+function contactRow(c, r) {
+  return { 'Name': clean(c.name), 'Email': clean(c.email), 'Phone': clean(c.phone),
+           'Contact name': clean(c.contact), 'Law firm': clean(c.firm || ''),
+           'Trademark': clean(r.wordmark || c.trademark || ''), 'Serial number': r.serialNumber };
 }
 
 // ---------- browser ----------
@@ -380,6 +492,9 @@ function parseArgs(argv) {
     else if (a === '--max') opts.max = Number(argv[++i]);
     else if (a === '--delay') opts.delay = Number(argv[++i]);
     else if (a === '--lookup-delay') opts.lookupDelay = Number(argv[++i]);
+    else if (a === '--api-key') opts.apiKeyArg = argv[++i];
+    else if (a === '--no-api') opts.noApi = true;
+    else if (a === '--batches-per-minute') opts.batchesPerMin = Number(argv[++i]);
     else if (a === '--all-fields') opts.allFields = true;
     else if (a === '--headless') opts.headless = true;
     else if (a === '--skip-existing') opts.skipExisting = true;
@@ -392,6 +507,8 @@ function parseArgs(argv) {
   if (!Number.isFinite(opts.max) || opts.max < 1) opts.max = opts.allFields ? ES_LIMIT : DEFAULT_CONTACT_MAX;
   if (!Number.isFinite(opts.delay) || opts.delay < 0) opts.delay = 5;
   if (!Number.isFinite(opts.lookupDelay) || opts.lookupDelay < 0) opts.lookupDelay = 2;
+  if (!Number.isFinite(opts.batchesPerMin) || opts.batchesPerMin < 0) opts.batchesPerMin = 4; // USPTO's published limit
+  opts.apiKey = opts.noApi ? null : readApiKey(opts.apiKeyArg);
   opts.max = Math.min(Math.floor(opts.max), ES_LIMIT);
   return opts;
 }
@@ -404,6 +521,11 @@ async function main() {
   const outDir = path.resolve(opts.out);
   fs.mkdirSync(outDir, { recursive: true });
   console.log(`${keywords.length} keywords loaded. Output folder: ${outDir}`);
+  if (!opts.allFields) {
+    console.log(opts.apiKey
+      ? 'Contacts: official USPTO API (key found) - fast, includes phone numbers.'
+      : 'Contacts: website lookups (no API key found) - slow. See README to add a free API key.');
+  }
 
   const summary = [];
   const used = new Set();
@@ -433,10 +555,25 @@ async function main() {
       try {
         let { rows, total } = await searchKeyword(page, tmpl, kw, opts.max, opts.delay, !opts.allFields);
         if (!opts.allFields && rows.length) {
-          const mins = Math.ceil(rows.length * opts.lookupDelay * 1.25 / 60);
+          const perMin = opts.apiKey ? opts.batchesPerMin * 25 + 55 : 60 / (opts.lookupDelay * 1.25);
+          const mins = Math.max(1, Math.ceil(rows.length / perMin));
           log(`${rows.length} trademarks, looking up contacts (about ${mins} min)... `);
           try {
-            rows = dropEmptyPhone(await lookupContacts(page, tmpl, rows, opts.lookupDelay));
+            if (opts.apiKey) {
+              const searchRows = rows;
+              let shown = 0;
+              try {
+                await lookupContactsApi(searchRows.map(r => r.serialNumber), opts.apiKey, opts.batchesPerMin,
+                  (done, total) => { if (done - shown >= 100 && done < total) { shown = done; log(`${done}/${total}... `); } });
+              } catch (e) {
+                e.partial = searchRows.filter(r => detailCache.has(r.serialNumber))
+                                      .map(r => contactRow(detailCache.get(r.serialNumber), r));
+                throw e;
+              }
+              rows = dropEmptyPhone(searchRows.map(r => contactRow(detailCache.get(r.serialNumber) || NO_DETAILS, r)));
+            } else {
+              rows = dropEmptyPhone(await lookupContacts(page, tmpl, rows, opts.lookupDelay));
+            }
           } catch (e) {
             // Blocked for good: save what we got as a partial file, then stop the run.
             const partial = e.partial || [];
