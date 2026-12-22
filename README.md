@@ -1,6 +1,6 @@
 # ScrapperTrademark
 
-Searches the USPTO trademark database ([tmsearch.uspto.gov](https://tmsearch.uspto.gov/search/search-results)) for a list of keywords and saves the results to Excel. You get one `.xlsx` file per keyword.
+Searches the USPTO trademark database ([tmsearch.uspto.gov](https://tmsearch.uspto.gov/search/search-results)) for a list of keywords and saves each trademark's **owner name and contact email** to Excel. You get one `.xlsx` file per keyword.
 
 ## What you need
 
@@ -31,10 +31,21 @@ You don't need Python or any accounts.
    ```
 3. An Edge window opens and the script runs the searches. Leave the window open and don't click in it. Progress shows in the terminal:
    ```
-   [1/5] zebra yoga ... 6718 rows -> zebra yoga.xlsx
+   [1/5] moonlight coffee ... 200 trademarks, looking up contacts (about 9 min)... 25/200... 50/200...
    ```
 4. The results are in the `results` folder:
-   - `<keyword>.xlsx`: one row per trademark, with serial number, wordmark, owner, filing date, abandonment date, live or dead status, goods and services, classes, attorney and more.
+   - `<keyword>.xlsx`: one row per trademark:
+
+     | Name | Email | Contact name | Trademark | Serial number |
+     |---|---|---|---|---|
+     | Doe, Jane | jane.doe@example.com | Doe, Jane | EXAMPLE COFFEE | 12345678 |
+     | Example Brands Inc | docket@examplelaw.example | John Smith | EXAMPLE TEA | 87654321 |
+
+     (Made-up example values.)
+
+     - **Name**: the trademark owner (a person or a company).
+     - **Email**: the email USPTO corresponds with. If an attorney filed the trademark, this is the attorney's or law firm's email, not the owner's.
+     - **Contact name**: the person that email belongs to.
    - `_summary.xlsx`: one row per keyword, with how many results it found and any error.
 
 ## Options
@@ -43,8 +54,10 @@ Add these after the file name, for example `node tm_search_scrape.js keywords.xl
 
 | Option | What it does | Default |
 |---|---|---|
-| `--max 500` | Most results to save per keyword | 10000, the site's limit |
-| `--delay 8` | Seconds to wait between requests. Raise it if you get blocked | 5 |
+| `--max 500` | Most trademarks to save per keyword (up to 10000) | 200 |
+| `--delay 8` | Seconds to wait between searches. Raise it if you get blocked | 5 |
+| `--lookup-delay 3` | Seconds to wait between contact lookups. Raise it if you get blocked | 2 |
+| `--all-fields` | Save every search field (status, dates, goods and services, classes and more) instead of contacts. This is much faster because it skips the contact lookups | off |
 | `--out myfolder` | Folder to save the files in | `results` |
 | `--skip-existing` | Skip keywords that already have a file in the output folder. Use it to finish a run that was interrupted | off |
 | `--headless` | Hide the browser window. This gets blocked by the site more often, so it's not recommended | off |
@@ -53,6 +66,10 @@ A `.csv` file with keywords in the first column also works as input. Old `.xls` 
 
 ## Good to know
 
+- **No phone numbers.** USPTO's trademark records don't include phone numbers. If a record ever does have one, a **Phone** column appears automatically.
+- **Some emails are blank.** Older trademarks, mostly from before about 2005, often have no email on file.
+- **Contacts are slow.** Each trademark needs its own lookup, about 2–3 seconds each, so 200 trademarks take about 9 minutes per keyword. A trademark that shows up under several keywords is only looked up once per run.
+- **If the run gets blocked for good,** the contacts found so far for that keyword are saved as `<keyword> (partial).xlsx` and the run stops. Wait, then run again with `--skip-existing`.
 - **Multi-word keywords match either word.** `zebra yoga` finds marks containing "zebra" or "yoga", ranked best match first. This is how the USPTO site's own search works.
 - **10,000 results per keyword at most.** The site doesn't return more than that.
 - **The site limits automated use.** If you send too many searches too fast, USPTO's bot protection blocks your internet connection for a while (HTTP 403). The script slows down, waits and retries on its own. If it still gets blocked:
@@ -78,4 +95,4 @@ Install Google Chrome; the steps are otherwise the same. If you don't have Chrom
 
 ## How it works
 
-The script opens the real USPTO search page in Edge and types a placeholder search into it. It records the request the site sends to its own search server. It then sends that same request from inside the browser for each of your keywords, 100 results at a time, and writes the results to Excel with [ExcelJS](https://github.com/exceljs/exceljs). Because the requests come from a real browser session, they pass the site's security check the same way a normal visitor does.
+The script opens the real USPTO search page in Edge and types a placeholder search into it. It records the request the site sends to its own search server. It then sends that same request from inside the browser for each of your keywords, 100 results at a time. For each trademark found, it fetches the case details, the same data the site shows when you open a trademark, and takes out the owner, correspondent and email. It writes the results to Excel with [ExcelJS](https://github.com/exceljs/exceljs). Because the requests come from a real browser session, they pass the site's security check the same way a normal visitor does.

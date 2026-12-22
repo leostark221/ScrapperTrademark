@@ -7,12 +7,14 @@
  * It uses your installed Microsoft Edge or Google Chrome, so no browser download is needed.
  *
  * Usage:
- *   node tm_search_scrape.js keywords.xlsx
- *   node tm_search_scrape.js keywords.xlsx --out results --max 2000 --delay 5 --headless
+ *   node tm_search_scrape.js keywords.xlsx                   (contacts: Name, Email, ... - first 200 per keyword)
+ *   node tm_search_scrape.js keywords.xlsx --max 500         (more results per keyword)
+ *   node tm_search_scrape.js keywords.xlsx --all-fields      (every field from the search, no contact lookup)
  *   node tm_search_scrape.js keywords.xlsx --skip-existing   (only do keywords that have no file yet)
  *
  * Keyword file: one keyword per row in column A of the first sheet (.xlsx or .csv).
  * Output: results/<keyword>.xlsx for each keyword, plus results/_summary.xlsx.
+ * Contacts take one extra request per trademark (about 2-3 s each) to stay under USPTO's rate limit.
  */
 const fs = require('fs');
 const path = require('path');
@@ -23,10 +25,11 @@ const SEARCH_PAGE = 'https://tmsearch.uspto.gov/search/search-results';
 const SENTINEL = 'zqxwplaceholderterm'; // dummy search used to learn how the site sends searches
 const PAGE_SIZE = 100;
 const ES_LIMIT = 10000;                 // the search backend won't page past this many results
+const DEFAULT_CONTACT_MAX = 200;        // default results per keyword when collecting contacts
 const HEADER_WORDS = new Set(['keyword', 'keywords', 'search', 'search term', 'search terms',
                               'term', 'terms', 'query']);
 
-const USAGE = `Usage: node tm_search_scrape.js <keywords.xlsx|.csv> [--out results] [--max ${ES_LIMIT}] [--delay 5] [--headless] [--skip-existing]`;
+const USAGE = `Usage: node tm_search_scrape.js <keywords.xlsx|.csv> [--max 200] [--out results] [--delay 5] [--lookup-delay 2] [--all-fields] [--skip-existing] [--headless]`;
 
 // ---------- small helpers ----------
 
@@ -178,7 +181,9 @@ async function captureTemplate(page, waitSeconds, quiet = false) {
 
 // ---------- run searches ----------
 
-async function fetchJson(page, tmpl, url, body) {
+// req = { method, headers }. searchTmpl is refreshed if the site blocks us and we reload the page.
+async function fetchJson(page, req, url, body, searchTmpl = req) {
+  const tmpl = req;
   let serverErrors = 0, blocks = 0;
   while (true) {
     let r;
@@ -195,6 +200,7 @@ async function fetchJson(page, tmpl, url, body) {
     if (r.status === 200) {
       try { return JSON.parse(r.text); } catch { r = { status: 202, text: 'non-JSON reply' }; }
     }
+    if (r.status === 404) return null;
 
     // 403/405/202 = the site's bot protection wants its security check run again.
     if ([0, 202, 403, 405].includes(r.status)) {
@@ -206,7 +212,7 @@ async function fetchJson(page, tmpl, url, body) {
       log(`\n  site blocked the request (HTTP ${r.status}); waiting ${wait}s, then reloading the page...`);
       await sleep(wait * 1000);
       const fresh = await captureTemplate(page, 90, true);
-      if (fresh) Object.assign(tmpl, fresh);
+      if (fresh) Object.assign(searchTmpl, fresh);
       continue;
     }
 
@@ -221,7 +227,7 @@ async function fetchJson(page, tmpl, url, body) {
   }
 }
 
-async function searchKeyword(page, tmpl, keyword, maxResults, delay) {
+async function searchKeyword(page, tmpl, keyword, maxResults, delay, contactsOnly) {
   const sub = (text, repl) => text.replace(new RegExp(SENTINEL, 'gi'), () => repl);
   const url = sub(tmpl.url, encodeURIComponent(keyword));
   const rawBody = sub(tmpl.body, JSON.stringify(keyword).slice(1, -1));
@@ -230,7 +236,10 @@ async function searchKeyword(page, tmpl, keyword, maxResults, delay) {
   try { bodyObj = rawBody ? JSON.parse(rawBody) : null; } catch { bodyObj = null; }
   const pageable = bodyObj && typeof bodyObj === 'object' && !Array.isArray(bodyObj)
                    && ('size' in bodyObj || 'from' in bodyObj);
-  if (pageable) delete bodyObj.highlight; // only used for on-screen highlighting; makes responses bigger
+  if (pageable) {
+    delete bodyObj.highlight; // only used for on-screen highlighting; makes responses bigger
+    if (contactsOnly) { bodyObj._source = ['wordmark']; delete bodyObj.aggs; } // contacts come from the detail lookup
+  }
 
   const rows = [];
   let total = null, offset = 0;
@@ -267,6 +276,79 @@ async function searchKeyword(page, tmpl, keyword, maxResults, delay) {
   return { rows, total };
 }
 
+// ---------- contact details (one lookup per trademark) ----------
+
+const DETAILS_URL = 'https://tmsearch.uspto.gov/tsdr-api-v1-0-0/tsdr-api?serialNumber=';
+const DETAILS_REQ = { method: 'GET', headers: { accept: 'application/json' } };
+const detailCache = new Map(); // serial -> contact, so a trademark found by two keywords is looked up once
+
+function addEmails(value, emails) {
+  const list = Array.isArray(value) ? value : String(value || '').split(/[;,\s]+/);
+  for (let e of list) {
+    e = String(e || '').trim();
+    if (e.includes('@') && !emails.has(e.toLowerCase())) emails.set(e.toLowerCase(), e);
+  }
+}
+
+function findPhones(obj, phones) {
+  if (Array.isArray(obj)) obj.forEach(v => findPhones(v, phones));
+  else if (obj && typeof obj === 'object') {
+    for (const [k, v] of Object.entries(obj)) {
+      if (/phone|telephone/i.test(k) && v != null && typeof v !== 'object') {
+        if (String(v).trim()) phones.add(String(v).trim());
+      } else findPhones(v, phones);
+    }
+  }
+}
+
+function contactFrom(detail) {
+  const md = (detail && detail.metadata) || {};
+  const owners = (md.owners || []).map(o => o && o.ipInfo && o.ipInfo.name).filter(Boolean);
+  const corr = (md.correspondent && md.correspondent.ipInfo) || {};
+  const att = (md.attorney && md.attorney.ipInfo) || {};
+  const emails = new Map();
+  addEmails(corr.contactAddress && corr.contactAddress.electronicAddresses, emails);
+  addEmails(att.contactAddress && att.contactAddress.electronicAddresses, emails);
+  const phones = new Set();
+  findPhones([md.owners, md.correspondent, md.attorney], phones);
+  return {
+    name: owners.join('; '),
+    email: [...emails.values()].join('; '),
+    phone: [...phones].join('; '),
+    contact: corr.name || att.name || '',
+  };
+}
+
+async function lookupContacts(page, searchTmpl, rows, delay) {
+  const out = [];
+  let looked = 0;
+  for (const r of rows) {
+    const serial = r.serialNumber;
+    let c = detailCache.get(serial);
+    if (!c) {
+      if (looked++ > 0) await pause(delay);
+      try {
+        const detail = await fetchJson(page, DETAILS_REQ, DETAILS_URL + encodeURIComponent(serial), null, searchTmpl);
+        c = detail ? contactFrom(detail) : { name: '', email: '', phone: '', contact: '(no details found)' };
+      } catch (e) {
+        e.partial = out; // keep what we have so it can still be saved
+        throw e;
+      }
+      detailCache.set(serial, c);
+    }
+    out.push({ 'Name': clean(c.name), 'Email': clean(c.email), 'Phone': clean(c.phone),
+               'Contact name': clean(c.contact), 'Trademark': r.wordmark || '', 'Serial number': serial });
+    if (out.length % 25 === 0 && out.length < rows.length) log(`${out.length}/${rows.length}... `);
+  }
+  return out;
+}
+
+// Phone numbers are rarely in USPTO's data; drop the column when none were found.
+function dropEmptyPhone(rows) {
+  if (rows.some(r => r.Phone)) return rows;
+  return rows.map(({ Phone, ...rest }) => rest);
+}
+
 // ---------- browser ----------
 
 // Uses the Edge or Chrome already installed on this computer, so no browser download is needed.
@@ -290,12 +372,15 @@ async function launchBrowser(headless) {
 // ---------- main ----------
 
 function parseArgs(argv) {
-  const opts = { out: 'results', max: ES_LIMIT, delay: 5, headless: false, input: null };
+  const opts = { out: 'results', max: null, delay: 5, lookupDelay: 2, headless: false, input: null,
+                 allFields: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--out') opts.out = argv[++i];
     else if (a === '--max') opts.max = Number(argv[++i]);
     else if (a === '--delay') opts.delay = Number(argv[++i]);
+    else if (a === '--lookup-delay') opts.lookupDelay = Number(argv[++i]);
+    else if (a === '--all-fields') opts.allFields = true;
     else if (a === '--headless') opts.headless = true;
     else if (a === '--skip-existing') opts.skipExisting = true;
     else if (a === '-h' || a === '--help') { console.log(USAGE); process.exit(0); }
@@ -303,8 +388,10 @@ function parseArgs(argv) {
     else { console.error(`Unknown argument: ${a}\n${USAGE}`); process.exit(1); }
   }
   if (!opts.input) { console.error(USAGE); process.exit(1); }
-  if (!Number.isFinite(opts.max) || opts.max < 1) opts.max = ES_LIMIT;
+  // Contacts need one lookup per trademark, so they default to fewer results.
+  if (!Number.isFinite(opts.max) || opts.max < 1) opts.max = opts.allFields ? ES_LIMIT : DEFAULT_CONTACT_MAX;
   if (!Number.isFinite(opts.delay) || opts.delay < 0) opts.delay = 5;
+  if (!Number.isFinite(opts.lookupDelay) || opts.lookupDelay < 0) opts.lookupDelay = 2;
   opts.max = Math.min(Math.floor(opts.max), ES_LIMIT);
   return opts;
 }
@@ -344,7 +431,23 @@ async function main() {
         continue;
       }
       try {
-        const { rows, total } = await searchKeyword(page, tmpl, kw, opts.max, opts.delay);
+        let { rows, total } = await searchKeyword(page, tmpl, kw, opts.max, opts.delay, !opts.allFields);
+        if (!opts.allFields && rows.length) {
+          const mins = Math.ceil(rows.length * opts.lookupDelay * 1.25 / 60);
+          log(`${rows.length} trademarks, looking up contacts (about ${mins} min)... `);
+          try {
+            rows = dropEmptyPhone(await lookupContacts(page, tmpl, rows, opts.lookupDelay));
+          } catch (e) {
+            // Blocked for good: save what we got as a partial file, then stop the run.
+            const partial = e.partial || [];
+            const pname = fname.replace(/\.xlsx$/, ' (partial).xlsx');
+            if (partial.length) await writeXlsx(path.join(outDir, pname), dropEmptyPhone(partial));
+            console.log(`\nSTOPPED: ${e.message}`);
+            summary.push({ keyword: clean(kw), total_found: total, rows_saved: partial.length,
+                           file: partial.length ? pname : '', error: clean(e.message) });
+            break;
+          }
+        }
         await writeXlsx(path.join(outDir, fname), rows.length ? rows : [{ result: 'No results' }]);
         const note = total == null || rows.length >= total ? '' : ` (site reports ${total} total)`;
         console.log(`${rows.length} rows -> ${fname}${note}`);
