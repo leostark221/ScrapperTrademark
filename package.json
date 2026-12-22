@@ -1,0 +1,14 @@
+{
+  "name": "tm-search-scraper",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Search USPTO Trademark Search for keywords from an Excel file and save one Excel file per keyword.",
+  "main": "tm_search_scrape.js",
+  "scripts": {
+    "test-run": "node tm_search_scrape.js keywords.xlsx --max 200"
+  },
+  "dependencies": {
+    "exceljs": "^4.4.0",
+    "playwright": "^1.49.0"
+  }
+}
