@@ -6,7 +6,7 @@ Searches the USPTO trademark database ([tmsearch.uspto.gov](https://tmsearch.usp
 
 - **Windows 10 or 11** (Mac and Linux also work, see [Mac and Linux](#mac-and-linux))
 - **Node.js 18 or newer.** Download the LTS installer from [nodejs.org](https://nodejs.org) and accept the defaults.
-- **Microsoft Edge**, which comes with Windows, or Google Chrome. You don't need to download a separate browser.
+- **Microsoft Edge** (comes with Windows) or Google Chrome, as a backup only. The script normally runs without opening any browser. It only opens one if USPTO's bot check asks for a real browser.
 - **A free USPTO API key** (strongly recommended). With it, contact lookups are about 6 times faster and include phone numbers. Without it, the script still works, but slowly and without phone numbers. See [Getting a USPTO API key](#getting-a-uspto-api-key).
 
 You don't need Python.
@@ -40,9 +40,10 @@ Keep the key private. Don't commit it or paste it anywhere public. If it leaks, 
    ```
    node tm_search_scrape.js keywords.xlsx
    ```
-3. An Edge window opens and the script runs the searches. Leave the window open and don't click in it. Progress shows in the terminal:
+3. The script runs in the terminal; normally no window opens. If USPTO asks for a real browser, an Edge window opens instead. Leave it open and don't click in it. Progress looks like this:
    ```
    Contacts: official USPTO API (key found) - fast, includes phone numbers.
+   Searching USPTO directly (no browser needed).
    [1/5] moonlight coffee ... 300 trademarks, looking up contacts (about 2 min)... 103/291... 216/291... 300 rows -> moonlight coffee.xlsx
    ```
 4. The results are in the `results` folder:
@@ -76,7 +77,8 @@ Add these after the file name, for example `node tm_search_scrape.js keywords.xl
 | `--all-fields` | Save every search field (status, dates, goods and services, classes and more) instead of contacts. This is much faster because it skips the contact lookups | off |
 | `--out myfolder` | Folder to save the files in | `results` |
 | `--skip-existing` | Skip keywords that already have a file in the output folder. Use it to finish a run that was interrupted | off |
-| `--headless` | Hide the browser window. This gets blocked by the site more often, so it's not recommended | off |
+| `--browser` | Always search through a browser window instead of direct requests | off |
+| `--headless` | When a browser is used, hide its window. This gets blocked by the site more often, so it's not recommended | off |
 
 A `.csv` file with keywords in the first column also works as input. Old `.xls` files don't; save them as `.xlsx` first.
 
@@ -111,4 +113,4 @@ Install Google Chrome; the steps are otherwise the same. If you don't have Chrom
 
 ## How it works
 
-The script opens the real USPTO search page in Edge and types a placeholder search into it. It records the request the site sends to its own search server. It then sends that same request from inside the browser for each of your keywords, 100 results at a time. For each trademark found, it fetches the case details and takes out the owner, correspondent, email and phone. With an API key, the details come from USPTO's official [TSDR API](https://developer.uspto.gov/node/165462), 25 trademarks per request plus single lookups in parallel, within USPTO's published limits. Without a key, they come from the search site, one at a time. It writes the results to Excel with [ExcelJS](https://github.com/exceljs/exceljs). Because the requests come from a real browser session, they pass the site's security check the same way a normal visitor does.
+USPTO has no official keyword-search API, so the keyword search uses the same search service the USPTO website uses. The script sends it the same request the website sends, for each of your keywords, 100 results at a time. If the site ever refuses plain requests, the script opens the search page in Edge, types a placeholder search to learn the request, and sends the searches from inside that browser instead. For each trademark found, it fetches the case details and takes out the owner, correspondent, email and phone. With an API key, the details come from USPTO's official [TSDR API](https://developer.uspto.gov/node/165462), 25 trademarks per request plus single lookups in parallel, within USPTO's published limits. Without a key, they come from the search site, one at a time. It writes the results to Excel with [ExcelJS](https://github.com/exceljs/exceljs). Because the requests come from a real browser session, they pass the site's security check the same way a normal visitor does.

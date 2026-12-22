@@ -4,7 +4,8 @@
  *
  * Setup (once, in this script's folder):
  *   npm install playwright exceljs
- * It uses your installed Microsoft Edge or Google Chrome, so no browser download is needed.
+ * Normally runs without a browser. Only if USPTO's bot check demands one does it open your installed
+ * Microsoft Edge or Google Chrome (no browser download needed).
  *
  * Usage:
  *   node tm_search_scrape.js keywords.xlsx                   (contacts: Name, Email, ... - first 200 per keyword)
@@ -19,7 +20,6 @@
 const fs = require('fs');
 const path = require('path');
 const ExcelJS = require('exceljs');
-const { chromium } = require('playwright');
 
 const SEARCH_PAGE = 'https://tmsearch.uspto.gov/search/search-results';
 const SENTINEL = 'zqxwplaceholderterm'; // dummy search used to learn how the site sends searches
@@ -31,7 +31,7 @@ const HEADER_WORDS = new Set(['keyword', 'keywords', 'search', 'search term', 's
 
 const USAGE = `Usage: node tm_search_scrape.js <keywords.xlsx|.csv> [--max 200] [--out results] [--delay 5]
        [--api-key KEY] [--batches-per-minute 4] [--no-api] [--lookup-delay 2]
-       [--all-fields] [--skip-existing] [--headless]
+       [--all-fields] [--skip-existing] [--browser] [--headless]
 The USPTO API key is read from --api-key, the USPTO_API_KEY variable, or api-key.txt in the script folder.`;
 
 // ---------- small helpers ----------
@@ -191,11 +191,17 @@ async function fetchJson(page, req, url, body, searchTmpl = req) {
   while (true) {
     let r;
     try {
-      r = await page.evaluate(async ({ url, method, headers, body }) => {
-        const res = await fetch(url, { method, headers, credentials: 'include',
-                                       body: method === 'GET' ? undefined : body });
-        return { status: res.status, text: await res.text() };
-      }, { url, method: tmpl.method, headers: tmpl.headers, body });
+      if (page) { // browser mode: send from inside the page so it carries the site's security cookie
+        r = await page.evaluate(async ({ url, method, headers, body }) => {
+          const res = await fetch(url, { method, headers, credentials: 'include',
+                                         body: method === 'GET' ? undefined : body });
+          return { status: res.status, text: await res.text() };
+        }, { url, method: tmpl.method, headers: tmpl.headers, body });
+      } else {    // direct mode: plain HTTP request, no browser
+        const res = await fetch(url, { method: tmpl.method, headers: tmpl.headers,
+                                       body: tmpl.method === 'GET' ? undefined : body });
+        r = { status: res.status, text: await res.text() };
+      }
     } catch (e) {
       r = { status: 0, text: e.message }; // page was navigating or the network dropped
     }
@@ -212,10 +218,12 @@ async function fetchJson(page, req, url, body, searchTmpl = req) {
                         'Wait 15-30 minutes, then run again with a bigger --delay.');
       }
       const wait = 30 * blocks;
-      log(`\n  site blocked the request (HTTP ${r.status}); waiting ${wait}s, then reloading the page...`);
+      log(`\n  site blocked the request (HTTP ${r.status}); waiting ${wait}s and retrying...`);
       await sleep(wait * 1000);
-      const fresh = await captureTemplate(page, 90, true);
-      if (fresh) Object.assign(searchTmpl, fresh);
+      if (page) {
+        const fresh = await captureTemplate(page, 90, true);
+        if (fresh) Object.assign(searchTmpl, fresh);
+      }
       continue;
     }
 
@@ -461,11 +469,45 @@ function contactRow(c, r) {
            'Trademark': clean(r.wordmark || c.trademark || ''), 'Serial number': r.serialNumber };
 }
 
-// ---------- browser ----------
+// ---------- direct search (no browser) ----------
+
+const SEARCH_API = 'https://tmsearch.uspto.gov/prod-stage-v1-0-0/tmsearch';
+const SEARCH_FIELDS = ['abandonDate', 'alive', 'attorney', 'cancelDate', 'coordinatedClass', 'currentBasis',
+  'designCodeDescription', 'disclaimer', 'drawingCode', 'filedDate', 'goodsAndServices', 'id',
+  'internationalClass', 'markDescription', 'markType', 'originalBasis', 'ownerFullText', 'ownerName',
+  'ownerType', 'priorityDate', 'publishForOppositionDate', 'registrationDate', 'registrationId',
+  'registrationType', 'supplementalRegistrationDate', 'translation', 'usClass', 'wordmark', 'wordmarkPseudoText'];
+
+// The same search request the USPTO website sends for a wordmark search.
+function directTemplate() {
+  const body = {
+    query: { bool: { must: [{ bool: { should: [
+      { match_phrase: { WM: { query: SENTINEL, boost: 5 } } },
+      { match: { WM: { query: SENTINEL, boost: 2 } } },
+      { match_phrase: { PM: { query: SENTINEL, boost: 2 } } },
+    ] } }] } },
+    size: PAGE_SIZE, from: 0, track_total_hits: true, _source: SEARCH_FIELDS,
+  };
+  return { url: SEARCH_API, method: 'POST', body: JSON.stringify(body),
+           headers: { 'content-type': 'application/json', accept: 'application/json' } };
+}
+
+// One test search; true if the site answers plain requests (so no browser is needed).
+async function directSearchWorks(tmpl) {
+  try {
+    const res = await fetch(tmpl.url, { method: 'POST', headers: tmpl.headers, body: tmpl.body });
+    if (res.status !== 200) return false;
+    const j = JSON.parse(await res.text());
+    return !!(j && j.hits && typeof j.hits === 'object');
+  } catch { return false; }
+}
+
+// ---------- browser (fallback only) ----------
 
 // Uses the Edge or Chrome already installed on this computer, so no browser download is needed.
 // Falls back to Playwright's own Chromium only if neither is found.
 async function launchBrowser(headless) {
+  const { chromium } = require('playwright'); // loaded only when a browser is actually needed
   for (const channel of ['msedge', 'chrome']) {
     try {
       const browser = await chromium.launch({ channel, headless });
@@ -497,6 +539,7 @@ function parseArgs(argv) {
     else if (a === '--batches-per-minute') opts.batchesPerMin = Number(argv[++i]);
     else if (a === '--all-fields') opts.allFields = true;
     else if (a === '--headless') opts.headless = true;
+    else if (a === '--browser') opts.useBrowser = true;
     else if (a === '--skip-existing') opts.skipExisting = true;
     else if (a === '-h' || a === '--help') { console.log(USAGE); process.exit(0); }
     else if (!opts.input) opts.input = a;
@@ -529,18 +572,26 @@ async function main() {
 
   const summary = [];
   const used = new Set();
-  const browser = await launchBrowser(opts.headless);
+  let browser = null, page = null;
   try {
-    const page = await browser.newPage();
-    const tmpl = await captureTemplate(page, opts.headless ? 30 : 90);
-    if (!tmpl) {
-      const shot = path.join(outDir, '_debug_screenshot.png');
-      await page.screenshot({ path: shot, fullPage: true });
-      console.error(`Could not detect the site's search request. A screenshot of what the browser saw is in ${shot}`);
-      process.exitCode = 1;
-      return;
+    // Search with plain requests when the site allows it; open a browser only if it insists.
+    let tmpl = directTemplate();
+    if (!opts.useBrowser && await directSearchWorks(tmpl)) {
+      console.log('Searching USPTO directly (no browser needed).\n');
+    } else {
+      if (!opts.useBrowser) console.log('The site wants a browser right now; opening one...');
+      browser = await launchBrowser(opts.headless);
+      page = await browser.newPage();
+      tmpl = await captureTemplate(page, opts.headless ? 30 : 90);
+      if (!tmpl) {
+        const shot = path.join(outDir, '_debug_screenshot.png');
+        await page.screenshot({ path: shot, fullPage: true });
+        console.error(`Could not detect the site's search request. A screenshot of what the browser saw is in ${shot}`);
+        process.exitCode = 1;
+        return;
+      }
+      console.log('Search request detected. Starting keywords.\n');
     }
-    console.log('Search request detected. Starting keywords.\n');
 
     for (let i = 0; i < keywords.length; i++) {
       const kw = keywords[i];
@@ -596,7 +647,7 @@ async function main() {
       if (i < keywords.length - 1) await pause(opts.delay);
     }
   } finally {
-    await browser.close();
+    if (browser) await browser.close();
     if (summary.length) {
       await writeXlsx(path.join(outDir, '_summary.xlsx'), summary, 'Summary');
       console.log(`\nDone. Files are in ${outDir} (see _summary.xlsx).`);
